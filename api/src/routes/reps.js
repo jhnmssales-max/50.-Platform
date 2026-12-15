@@ -90,6 +90,18 @@ function mapDbError(err) {
   if (err.code === '22023') return httpError(409, err.message);
   if (err.code === '23503') return httpError(400, 'That rep or dealer does not exist');
   if (err.code === '23505') return httpError(409, 'That already exists');
+  // A check constraint refusing the row is a rule the database holds, not a
+  // crash, and it reached the user as a bare "Internal server error" -- which
+  // reads as the platform being broken rather than as a step not yet taken.
+  // The one that actually happens: the house-account migration has not been
+  // run on this database, so a won lead with no rep is still refused while
+  // the dashboard already offers the option.
+  if (err.code === '23514' && err.constraint === 'rep_leads_won_has_closer') {
+    return httpError(409, 'This database still requires a rep on every won lead, so a house account cannot be saved yet. Run the house-account migration (supabase/migrations/20261215000000_house_account_leads.sql) and try again.', 'migration_pending');
+  }
+  if (err.code === '23514' && err.constraint) {
+    return httpError(409, `The database refused that: it breaks the rule ${err.constraint}.`);
+  }
   return err;
 }
 
