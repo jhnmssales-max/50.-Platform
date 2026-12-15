@@ -361,6 +361,10 @@
   .wiz{margin:10px 0 2px;}
   /* .btn sets display, which beats the bare [hidden] attribute. */
   .wiz [hidden]{display:none !important;}
+  /* Same reason, for fields a dialog hides as you fill it in (the onboarder
+     on a house account): a later rule setting display on an input, select or
+     label would otherwise show it again. */
+  form [hidden]{display:none !important;}
   .wiz .wbar{display:flex;gap:5px;margin:0 0 10px;}
   .wiz .wstep{flex:1;height:5px;min-width:0;border:0;border-radius:3px;background:var(--line);
          padding:0;font-size:0;cursor:pointer;-webkit-appearance:none;appearance:none;}
@@ -2463,7 +2467,10 @@ async function renderLeads(opts){
             daysSince(x.found_on) + ' day' + (daysSince(x.found_on) === 1 ? '' : 's') + '</span></div>'
           : '') + '</td>' +
       '<td data-label="Status"><span class="pill ' + x.status + '">' + x.status + '</span></td>' +
-      (showWonBy ? '<td data-label="Won by"' + (x.status === 'won' ? '' : ' class="nomob"') + '>' + (x.status === 'won' ? esc(repName(x.closed_by_rep_id)) + (x.onboarded_by_rep_id ? '<div class="muted">onboarded by ' + esc(repName(x.onboarded_by_rep_id)) + '</div>' : '') : '') + '</td>' : '') +
+      // A won lead with no closer is a house account, not a missing name, and
+      // has to read as one -- an empty cell here looks like the credit was
+      // lost.
+      (showWonBy ? '<td data-label="Won by"' + (x.status === 'won' ? '' : ' class="nomob"') + '>' + (x.status === 'won' ? (x.closed_by_rep_id ? esc(repName(x.closed_by_rep_id)) : '<span class="muted">House account</span>') + (x.onboarded_by_rep_id ? '<div class="muted">onboarded by ' + esc(repName(x.onboarded_by_rep_id)) + '</div>' : '') : '') + '</td>' : '') +
       // Edit sits on every row the viewer can see. The database already
       // decides who may change what -- rep_leads_own_update lets a rep touch
       // only leads they brought in or closed, rep_leads_platform_staff_update
@@ -2765,19 +2772,35 @@ function winLeadDialog(id){
   openDialog(
     '<h3>Mark ' + esc(lead.company_name) + ' won</h3>' +
     '<p class="muted">Whoever closes the lead gets the sign-up credit. The rep who only found it is not paid.</p>' +
-    '<form id="winForm"><label>Closed by</label><select name="closed_by_rep_id" required>' + repOptions(lead.brought_in_by_rep_id, { blank: 'Choose a rep…', activeOnly: true }) + '</select>' +
-    '<label>Onboarded by <span class="muted">(earns nothing unless you have turned the onboarder rate on)</span></label>' +
-    '<select name="onboarded_by_rep_id">' + repOptions('', { blank: '— nobody —', activeOnly: true }) + '</select>' +
+    '<form id="winForm"><label>Closed by</label><select name="closed_by_rep_id" id="winCloser" required>' +
+      repOptions(lead.brought_in_by_rep_id, { blank: 'Choose a rep…', activeOnly: true }) +
+      '<option value="house">House account — nobody is paid</option></select>' +
+    '<p class="muted" id="winHouseNote" hidden style="margin:6px 0 0">Nobody is credited and nobody earns anything. Use this for the in-house companies, the ones a dealer sent you, and the ones you closed yourself.</p>' +
+    '<label id="winOnbLabel">Onboarded by <span class="muted">(earns nothing unless you have turned the onboarder rate on)</span></label>' +
+    '<select name="onboarded_by_rep_id" id="winOnboarder">' + repOptions('', { blank: '— nobody —', activeOnly: true }) + '</select>' +
     '<label>Their 50. account</label><select name="tenant_id"><option value="">Not set up yet</option>' +
       state.dealers.map((d) => '<option value="' + d.tenant_id + '"' + ((d.closer_rep_id || d.onboarder_rep_id) ? ' disabled' : '') + '>' + esc(d.name) + ((d.closer_rep_id || d.onboarder_rep_id) ? ' (already has reps)' : '') + '</option>').join('') + '</select>' +
     '<div class="actions"><button type="button" class="btn secondary" id="cancelDlg">Cancel</button><button class="btn" type="submit">Mark won</button></div></form>'
   );
   $('cancelDlg').addEventListener('click', closeDialog);
+  // A house account credits nobody, so the onboarder field has nothing to say.
+  // It is cleared and hidden rather than left sitting there half-applicable:
+  // the server refuses a house account that names anyone, and a field you can
+  // still fill in is a field someone will fill in.
+  const closerSel = $('winCloser'), onbSel = $('winOnboarder'), onbLabel = $('winOnbLabel'), houseNote = $('winHouseNote');
+  closerSel.addEventListener('change', () => {
+    const house = closerSel.value === 'house';
+    if(house) onbSel.value = '';
+    onbSel.hidden = house; onbLabel.hidden = house; houseNote.hidden = !house;
+  });
   $('winForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const d = formData(e.target);
+    const house = d.closed_by_rep_id === 'house';
     try{
-      await post('/rep-leads/' + id + '/win', { closed_by_rep_id: d.closed_by_rep_id, onboarded_by_rep_id: d.onboarded_by_rep_id || null, tenant_id: d.tenant_id || null });
+      await post('/rep-leads/' + id + '/win', house
+        ? { house_account: true, tenant_id: d.tenant_id || null }
+        : { closed_by_rep_id: d.closed_by_rep_id, onboarded_by_rep_id: d.onboarded_by_rep_id || null, tenant_id: d.tenant_id || null });
       closeDialog(); flash('Marked won.', true); await loadReps(); await renderLeads();
     }catch(err){ dialogError(err.message); }
   });
@@ -3390,7 +3413,8 @@ async function renderBuilds(){
           '<tr><td><b>' + esc(b.company_name) + '</b>' + (b.website ? '<div class="muted">' + esc(b.website) + '</div>' : '<div class="muted">no website</div>') +
             (b.notes ? '<div class="muted">' + esc(b.notes) + '</div>' : '') + '</td>' +
           '<td>' + esc(b.contact_name || '') + '<div class="muted">' + esc(b.email || 'no email') + '</div></td>' +
-          '<td>' + esc(b.closed_by_name || '—') + '</td>' +
+          // No name is a house account, not a name that went missing.
+          '<td>' + (b.closed_by_name ? esc(b.closed_by_name) : '<span class="muted">House account</span>') + '</td>' +
           '<td>' + esc(plainDate(b.closed_on)) + '</td>' +
           '<td class="num">' + b.file_count + '</td>' +
           '<td class="num"><button class="btn" data-build="' + b.id + '">Build dashboard</button></td></tr>'

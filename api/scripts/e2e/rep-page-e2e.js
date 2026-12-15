@@ -426,6 +426,50 @@ async function main() {
       assert(a && a.closer === 'Alice Rep' && a.onboarder === 'Bob Rep', JSON.stringify(a));
       return `assignment: closer ${a.closer}, onboarder ${a.onboarder}`;
     });
+    // The companies nobody sold. Before this existed the dialog simply refused
+    // to let them be won -- the rep field was required -- so they sat in the
+    // pipeline as open leads however long ago they had signed.
+    await check('A lead can be won as a house account: no rep named, nobody assigned, and the column says so', async () => {
+      await openAddLead(page);
+      await page.fill('#leadForm [name=company_name]', 'House Account Co');
+      await page.selectOption('#leadForm [name=brought_in_by_rep_id]', { label: 'Alice Rep' });
+      await page.click('#leadForm button[type=submit]');
+      await page.waitForFunction(() => document.getElementById('tab-leads').textContent.includes('House Account Co'), { timeout: 15000 });
+      const row = page.locator('#tab-leads tbody tr', { hasText: 'House Account Co' });
+      await row.locator('[data-win]').first().click();
+      await page.waitForSelector('#winForm');
+      const assignmentsBefore = (await sql('select count(*)::int n from rep_assignments'))[0].n;
+      await page.selectOption('#winForm [name=closed_by_rep_id]', 'house');
+      // Choosing it takes the onboarder field away. A field you can still fill
+      // in is a field someone will fill in, and the server refuses a house
+      // account that names anyone.
+      await page.waitForFunction(() => {
+        const o = document.getElementById('winOnboarder'), n = document.getElementById('winHouseNote');
+        return o && o.hidden === true && o.offsetParent === null && n && n.hidden === false;
+      }, { timeout: 8000 });
+      await page.click('#winForm button[type=submit]');
+      await page.waitForFunction(() => !document.getElementById('winForm'), { timeout: 15000 });
+
+      const [l] = await sql(`select status, closed_by_rep_id, onboarded_by_rep_id, closed_on, tenant_id from rep_leads where company_name = 'House Account Co'`);
+      eq(l.status, 'won', 'won');
+      eq(l.closed_by_rep_id, null, 'nobody closed it');
+      eq(l.onboarded_by_rep_id, null, 'nobody onboarded it');
+      assert(l.closed_on, 'closed_on is set');
+      eq(l.tenant_id, null, 'no dealer attached');
+      eq((await sql('select count(*)::int n from rep_assignments'))[0].n, assignmentsBefore, 'somebody was assigned to it');
+
+      await revealWonLeads(page);
+      await page.waitForFunction(() => {
+        const tr = [...document.querySelectorAll('#tab-leads tbody tr')].find((r) => r.textContent.includes('House Account Co'));
+        return tr && /House account/.test(tr.textContent);
+      }, { timeout: 15000 });
+
+      // Tidy it away. Every assertion above has already run, and the later
+      // search and pagination checks compare the lead list name by name, so
+      // this fixture is not left behind for them to trip over.
+      await sql(`delete from rep_leads where company_name = 'House Account Co'`);
+      return 'won with no closer, no assignment written, and the Won by column reads "House account"';
+    });
     await check('Dealers tab: Dealer B (not activated) can be given reps; the start-date box shows for admin', async () => {
       await page.click('[data-tab=dealers]');
       await page.waitForSelector('#tab-dealers tr[data-tenant]');
@@ -749,9 +793,13 @@ async function main() {
     });
 
     await check('Removing a rep who closed something keeps the row; one who never did is deleted', async () => {
-      // A rep with a won lead to their name. Nulling the closer on that lead
-      // is what rep_leads_won_has_closer forbids, so this one has to be CLOSED
-      // rather than deleted, however little money ever moved.
+      // A rep with a won lead to their name. That lead is the record of what
+      // they closed, so this one has to be CLOSED rather than deleted, however
+      // little money ever moved — remove_rep's test is "is there anything
+      // pointing at them at all", not "did they ever earn". (The database
+      // would now accept a won lead with no closer at all, since that is a
+      // house account, but a rep leaving does not turn their closed companies
+      // into house accounts.)
       const [withHistory] = await sql(`insert into reps (name, email) values ('Closer Rep','closer@x.test') returning id`);
       await sql(`insert into rep_leads (company_name, brought_in_by_rep_id, closed_by_rep_id, status, closed_on)
                  values ('Something They Closed', $1, $1, 'won', current_date)`, [withHistory.id]);
