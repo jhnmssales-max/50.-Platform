@@ -23,9 +23,17 @@
 -- rather than a silent house account: staff have to say house_account
 -- explicitly. This migration widens what the database allows; it does not make
 -- a missing closer the default anywhere.
+--
+-- REPLAYABLE
+-- Migrations here are applied by hand in the Supabase SQL editor, so this one
+-- was run as two statements against production before the file settled. A
+-- replay of the whole directory would then have failed on a constraint that
+-- was already gone, and taken everything after it down with it. Written so
+-- running it twice is the same as running it once.
 begin;
 
-alter table rep_leads drop constraint rep_leads_won_has_closer;
+alter table rep_leads drop constraint if exists rep_leads_won_has_closer;
+alter table rep_leads drop constraint if exists rep_leads_won_has_date;
 
 alter table rep_leads add constraint rep_leads_won_has_date
   check (status <> 'won' or closed_on is not null);
