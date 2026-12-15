@@ -468,6 +468,43 @@ async function main() {
       return 'the helper attached dealer-a and put Alice on it as closer';
     });
 
+    // The companies nobody sold: the in-house ones, the ones a dealer referred,
+    // the ones Joseph closed himself. Before house_account existed these could
+    // not be marked won at all -- the route demanded a closer and
+    // rep_leads_won_has_closer backed it up -- so real signed companies sat in
+    // the pipeline as open leads. A blank rep field is still an error; saying
+    // house account has to be deliberate.
+    await check('A house account is won with no rep on it, and an empty rep field is still refused', async () => {
+      const lead = (await api('POST', '/rep-leads', { as: USERS.admin, body: { company_name: 'House Account Co' } })).body;
+      const blank = await api('POST', `/rep-leads/${lead.id}/win`, { as: USERS.admin, body: {} });
+      eq(blank.status, 400, 'no closer and no house_account');
+
+      const both = await api('POST', `/rep-leads/${lead.id}/win`, { as: USERS.admin, body: { house_account: true, closed_by_rep_id: rep.Alice.id } });
+      eq(both.status, 400, 'a house account that also names a rep');
+
+      const assignmentsBefore = (await sql('select count(*)::int n from rep_assignments'))[0].n;
+      const r = await api('POST', `/rep-leads/${lead.id}/win`, { as: USERS.admin, body: { house_account: true } });
+      eq(r.status, 200, 'win');
+      eq(r.body.status, 'won', 'status');
+      eq(r.body.closed_by_rep_id, null, 'nobody closed it');
+      eq(r.body.onboarded_by_rep_id, null, 'nobody onboarded it');
+      assert(r.body.closed_on, 'closed_on is still set');
+      eq((await sql('select count(*)::int n from rep_assignments'))[0].n, assignmentsBefore, 'and nobody was assigned to anything');
+
+      // A rep cannot declare one: that would be a rep taking themselves off
+      // their own closed lead.
+      const spare = (await api('POST', '/rep-leads', { as: ALICE, body: { company_name: 'Not Hers To House' } })).body;
+      const byRep = await api('POST', `/rep-leads/${spare.id}/win`, { as: ALICE, body: { house_account: true } });
+      eq(byRep.status, 403, 'a rep cannot mark one a house account');
+      eq(byRep.body.code, 'staff_only', 'code');
+      await api('DELETE', `/rep-leads/${spare.id}`, { as: USERS.admin });
+
+      // Tidied away: the checks that follow count what each rep can see, and a
+      // lead belonging to nobody is not part of any of those sums.
+      await sql('delete from rep_leads where id = $1', [lead.id]);
+      return 'won with no closer, no assignment written; blank field -> 400, rep -> 403 staff_only';
+    });
+
     // ===========================================================================
     section('Money: the closer earns everything, the onboarder nothing');
     await check('A cleared activation pays the closer $50 and nobody else, even with an onboarder named', async () => {

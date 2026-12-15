@@ -773,10 +773,15 @@ router.delete('/rep-leads/:id', requireAuth, wrap(async (req, res) => {
 }));
 
 const winBody = z.object({
-  closed_by_rep_id: uuid.optional(),
+  closed_by_rep_id: uuid.nullable().optional(),
   onboarded_by_rep_id: uuid.nullable().optional(),
   tenant_id: uuid.nullable().optional(),
   effective_from: z.string().datetime({ offset: true }).optional(),
+  // A house account: the company signed, but nobody is paid for it. Said in
+  // its own field rather than inferred from a missing closed_by_rep_id, so a
+  // form that fails to send the rep is still an error instead of quietly
+  // becoming a house account.
+  house_account: z.boolean().optional(),
 });
 
 // Winning a lead: the company said yes. Whoever closed it gets the credit, and
@@ -787,6 +792,11 @@ const winBody = z.object({
 // build happens after Joseph has approved it. Staff may additionally point the
 // lead at an existing 50. dealer (tenant_id), which puts the reps on it; that
 // assignment is what actually earns.
+//
+// Staff may also mark it a HOUSE ACCOUNT (house_account: true): the company
+// signed, but nobody is paid. No rep goes on the lead, so no assignment is
+// written and the earnings worker has nothing to find. Pointing a house
+// account at a dealer records which dealer it became and nothing more.
 router.post('/rep-leads/:id/win', requireAuth, wrap(async (req, res) => {
   const id = parseOr400(uuid, req.params.id);
   const body = parseOr400(winBody, req.body || {});
@@ -797,23 +807,36 @@ router.post('/rep-leads/:id/win', requireAuth, wrap(async (req, res) => {
     if (cur.status === 'won') throw httpError(409, 'This lead is already won');
 
     // A rep wins it for themselves; only staff may name someone else, attach
-    // a dealer, or backdate.
-    const closer = ctx.is_rep ? ctx.rep_id : body.closed_by_rep_id;
-    if (!closer) throw httpError(400, 'Say which rep closed it');
-    if (ctx.is_rep && (body.tenant_id || body.onboarded_by_rep_id || body.effective_from)) {
+    // a dealer, backdate, or call it a house account.
+    if (ctx.is_rep && (body.tenant_id || body.onboarded_by_rep_id || body.effective_from || body.house_account)) {
       throw httpError(403, 'A rep marks the lead won; Joseph sets up the dealer.', 'staff_only');
     }
-    if (body.tenant_id) {
+    // A house account is a won lead nobody is paid for: the in-house
+    // companies, the ones a dealer referred, the ones Joseph closes himself.
+    // It names no rep at all, so no rep_assignments row is ever written for it
+    // and no earnings can follow. Saying it has to be deliberate -- a blank
+    // rep field on its own is still an error.
+    const house = !ctx.is_rep && body.house_account === true;
+    if (house && (body.closed_by_rep_id || body.onboarded_by_rep_id)) {
+      throw httpError(400, 'A house account is not credited to anyone. Leave both rep fields empty.');
+    }
+    const closer = ctx.is_rep ? ctx.rep_id : (house ? null : body.closed_by_rep_id || null);
+    if (!closer && !house) throw httpError(400, 'Say which rep closed it, or mark it a house account');
+    if (body.tenant_id && !house) {
       await client.query('select assign_rep($1, $2, $3, $4)', [
         body.tenant_id, closer, body.onboarded_by_rep_id || null, body.effective_from || null,
       ]);
     } else if (body.effective_from) {
-      throw httpError(400, 'effective_from only applies together with a dealer (tenant_id)');
+      // Nothing is being assigned, so there is no assignment for a start date
+      // to apply to -- on a house account or without a dealer alike.
+      throw httpError(400, house
+        ? 'A house account has no rep assignment, so effective_from does not apply'
+        : 'effective_from only applies together with a dealer (tenant_id)');
     }
     const { rows: [l] } = await client.query(
       `update rep_leads set status = 'won', closed_by_rep_id = $2, onboarded_by_rep_id = $3, closed_on = (now() at time zone 'America/New_York')::date, tenant_id = $4
        where id = $1 returning ${LEAD_COLUMNS.replace(/l\./g, '')}`,
-      [id, closer, body.onboarded_by_rep_id || null, body.tenant_id || null]
+      [id, closer, house ? null : body.onboarded_by_rep_id || null, body.tenant_id || null]
     );
     if (!l) throw httpError(404, 'No such lead');
     return l;
