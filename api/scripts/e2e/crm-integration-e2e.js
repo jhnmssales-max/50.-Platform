@@ -293,6 +293,16 @@ async function main() {
     check('a referral link comes back', Boolean(won.body?.invite_link?.url), won.body?.invite_link?.url);
     check('the invite is emailed', sent.length === before + 1, `${sent.length - before} email(s)`);
     check('it goes to the customer', sent[sent.length - 1]?.To === customerEmail, sent[sent.length - 1]?.To);
+    check('the shareable link comes back for a text message',
+      /^https:\/\/go\.referwith50\.com\/r\/[A-Za-z0-9_-]+$/.test(won.body?.share_link?.url || ''), won.body?.share_link?.url);
+    const shareRow = await withClient(dbUrl(DB), async (c) =>
+      (await c.query(
+        `select s.kind, s.customer_id = i.customer_id as same_customer
+           from referral_links s join referral_links i on i.code = $2
+          where s.code = $1`,
+        [won.body?.share_link?.code, won.body?.invite_link?.code])).rows[0]);
+    check('it is that customer\'s own share link', shareRow?.kind === 'share' && shareRow?.same_customer === true,
+      JSON.stringify(shareRow));
 
     console.log('\nThe retry that used to invite twice');
     const beforeRetry = sent.length;
@@ -302,6 +312,7 @@ async function main() {
     });
     check('a retry replays the original response', retry.status === 201);
     check('a retry returns the same link', retry.body?.invite_link?.url === won.body?.invite_link?.url);
+    check('a retry returns the same shareable link', retry.body?.share_link?.url === won.body?.share_link?.url);
     check('a retry sends no second email', sent.length === beforeRetry, `${sent.length - beforeRetry} extra`);
 
     console.log('\n"Won" and "delivered" both firing, about one person');
@@ -315,6 +326,8 @@ async function main() {
       `status ${delivered.status}, ${sent.length - beforeDelivered} extra email(s), reason=${delivered.body?.email?.reason}`);
     check('it still answers with the customer and their link',
       Boolean(delivered.body?.customer?.id && delivered.body?.invite_link?.url));
+    check('and the same shareable link, not a new one',
+      delivered.body?.share_link?.url === won.body?.share_link?.url, delivered.body?.share_link?.url);
     const rowCount = await withClient(dbUrl(DB), async (c) =>
       (await c.query('select count(*)::int n from customers where email = $1', [customerEmail])).rows[0].n);
     check('no duplicate customer row', rowCount === 1, `${rowCount} row(s)`);
@@ -432,6 +445,7 @@ async function main() {
       method: 'POST', credential: token, body: { name: 'Regress Person', email: personEmail },
     });
     check('a staff member can still add a customer', firstAdd.status === 201, `status ${firstAdd.status}`);
+    check('the dashboard response is unchanged (no share_link)', !('share_link' in (firstAdd.body || {})));
     const afterFirst = sent.length;
     const secondAdd = await request('/api/customers', {
       method: 'POST', credential: token, body: { name: 'Regress Person', email: personEmail },

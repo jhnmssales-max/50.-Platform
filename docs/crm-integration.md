@@ -69,9 +69,18 @@ the customer, mints their personal referral link, and emails it to them.
     "code": "dalehostetler-8T_lW4",
     "url": "https://go.referwith50.com/fifty-template-customer.html?code=dalehostetler-8T_lW4"
   },
+  "share_link": {
+    "code": "aB3dE5fG7h",
+    "url": "https://go.referwith50.com/r/aB3dE5fG7h"
+  },
   "email": { "sent": true, "resent": false }
 }
 ```
+
+`share_link.url` is the link the customer hands to friends and family — the
+one to put in a text message. It is the customer's permanent link: every call
+for the same customer returns the same one. `invite_link.url` is different: it
+opens the customer's own page (the one the invite email links to).
 
 `201` means the customer is new. `200` means they were already on the list.
 
