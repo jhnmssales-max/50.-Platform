@@ -2,7 +2,8 @@ const express = require('express');
 const cors = require('cors');
 const { z } = require('zod');
 const { requireAuth, requireAuthOrApiKey } = require('../middleware/auth');
-const { withUserTransaction, getCallerContext } = require('../db');
+const { nanoid } = require('nanoid');
+const { withUserTransaction, withPublicTransaction, getCallerContext } = require('../db');
 const { MAX_KEY_LENGTH, claimKey, completeKey, releaseKey } = require('../lib/idempotency');
 const { buildInviteUrl, ensureInviteLink, sendInviteEmail } = require('../lib/customerInvite');
 const { noteDeliveryOutcome } = require('../lib/deliveryOutcome');
@@ -273,6 +274,39 @@ router.post('/customers', requireAuthOrApiKey, async (req, res, next) => {
 
     const inviteUrl = buildInviteUrl(result.link.code, result.ctx.tenant_domain);
 
+    // A CRM wants the link the customer actually SHARES, so it can text it
+    // to them in the same step (e.g. Velocity: "here's your personal
+    // referral link"). The invite link above opens the customer's own page;
+    // the share link is what their friends click. It is persistent -- one
+    // per customer, create_share_link hands back the existing one on every
+    // later call -- so minting it here is the same link the customer's page
+    // would show them. Only for API-key callers: the dashboard has no use
+    // for it, and its behaviour stays as it was. Best-effort: a failure here
+    // leaves share_link null rather than failing a customer that exists.
+    let shareLink = null;
+    if (req.apiKeyId) {
+      try {
+        shareLink = await withPublicTransaction(async (client) => {
+          for (let attempt = 0; attempt < 5; attempt++) {
+            try {
+              const { rows: [row] } = await client.query('select * from create_share_link($1, $2)', [
+                result.link.code,
+                nanoid(10),
+              ]);
+              return row;
+            } catch (err) {
+              if (err.code === '23505' && attempt < 4) continue;
+              throw err;
+            }
+          }
+          return null;
+        });
+      } catch (shareErr) {
+        console.error('Could not mint share link for CRM caller:', shareErr.message);
+        shareLink = null;
+      }
+    }
+
     const responseBody = {
       // `reused` is the difference between "added" and "resent", which the
       // dealer needs told: pressing Add and seeing "Customer added" for
@@ -287,6 +321,12 @@ router.post('/customers', requireAuthOrApiKey, async (req, res, next) => {
         created_at: result.link.created_at,
       },
     };
+    if (req.apiKeyId) {
+      const base = (process.env.FRONTEND_BASE_URL || '').replace(/\/$/, '');
+      responseBody.share_link = shareLink
+        ? { code: shareLink.code, url: base ? `${base}/r/${encodeURIComponent(shareLink.code)}` : null }
+        : null;
+    }
 
     // An automated caller never resends to somebody already on the list.
     //
